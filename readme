@@ -1,0 +1,305 @@
+# 🌾 Crop Detection & Segmentation with YOLO26
+
+Fine-tuned **YOLO26n-seg** model that detects **and** segments five different crops in field imagery. It returns a bounding box, a pixel-level mask and a class label for every crop instance it finds.
+
+| | |
+|---|---|
+| **Model** | YOLO26n-seg (Ultralytics), fine-tuned from COCO-pretrained weights |
+| **Task** | Instance segmentation (bounding boxes + masks) |
+| **Classes** | `fenugreek`, `gram`, `linseed`, `potato`, `wheat` |
+| **Best validation result** | **0.964 mAP50** (box and mask), **0.812 / 0.830 mAP50-95** (box / mask) |
+| **Model size** | 6.3 MB, 2.7M parameters, 9.1 GFLOPs |
+| **Training hardware** | Single NVIDIA Tesla T4 (Google Colab), about 5.5 minutes |
+
+---
+
+## 📑 Table of Contents
+
+1. [Overview](#-overview)
+2. [Results](#-results)
+3. [Dataset](#-dataset)
+4. [Model & Training Configuration](#-model--training-configuration)
+5. [Repository Structure](#-repository-structure)
+6. [Getting Started](#-getting-started)
+7. [Reproducing the Training](#-reproducing-the-training)
+8. [Inference](#-inference)
+9. [Exporting the Model](#-exporting-the-model)
+10. [Limitations & Honest Notes](#-limitations--honest-notes)
+11. [Future Work](#-future-work)
+12. [Acknowledgements](#-acknowledgements)
+
+---
+
+## 🔍 Overview
+
+Knowing *which* crop is growing *where* is the basis of precision agriculture: yield estimation, field monitoring, crop-specific treatment and land-use mapping all start with it. This project fine-tunes a lightweight YOLO segmentation model to tell five crops apart and outline them in an image.
+
+Why a segmentation model rather than a plain detector?
+
+- **Masks give area, not just location.** Pixel-level outlines let you estimate how much of a frame each crop covers, which a bounding box cannot do reliably.
+- **Boxes come for free.** The model still outputs standard bounding boxes, so it works in detection-only pipelines too.
+- **It stays small.** The `n` (nano) variant is only 6.3 MB, which makes it a realistic candidate for edge or embedded deployment.
+
+The full workflow lives in a single notebook, `segmentation_model_training.ipynb`: dataset download from Roboflow, fine-tuning with Ultralytics, validation, and exporting the best weights.
+
+---
+
+## 📊 Results
+
+Training ran for **40 epochs** before early stopping (patience = 15) ended it. The best checkpoint was at **epoch 25** and was saved as `best.pt`.
+
+### Overall validation metrics (best checkpoint)
+
+| Metric | Box | Mask |
+|---|:---:|:---:|
+| Precision | 0.894 | 0.894 |
+| Recall | 0.883 | 0.883 |
+| mAP@50 | **0.964** | **0.964** |
+| mAP@50-95 | **0.812** | **0.830** |
+
+### Per-class performance (best checkpoint)
+
+| Class | Val images | Instances | Precision | Recall | mAP50 | Mask mAP50-95 |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| 🌿 fenugreek | 1 | 9 | 1.000 | 0.499 | 0.951 | 0.719 |
+| 🫘 gram | 3 | 16 | 0.619 | 0.914 | 0.885 | 0.713 |
+| 🌱 linseed | 1 | 5 | 0.886 | 1.000 | 0.995 | 0.895 |
+| 🥔 potato | 5 | 5 | 0.987 | 1.000 | 0.995 | 0.928 |
+| 🌾 wheat | 11 | 18 | 0.978 | 1.000 | 0.995 | 0.894 |
+
+**Takeaways**
+
+- **Wheat, potato and linseed** are detected very reliably, with near-perfect recall and strong mask quality.
+- **Gram** is found well (91% recall) but with more false positives (62% precision). It is the class most likely to be confused with something else.
+- **Fenugreek** has perfect precision but only ~50% recall. When the model predicts fenugreek it is right, but it misses about half of the real instances.
+
+### Training curve highlights
+
+| Epoch | Box mAP50 | Box mAP50-95 | Notes |
+|:---:|:---:|:---:|---|
+| 1 | 0.146 | 0.092 | Start of fine-tuning |
+| 9 | 0.813 | 0.637 | Fast early gains |
+| 20 | 0.953 | 0.796 | First strong plateau |
+| **25** | **0.963** | **0.807** | ⭐ Best checkpoint, saved as `best.pt` |
+| 40 | 0.978 | 0.820 | Last epoch before early stopping |
+
+> The validation curve is noisy from epoch to epoch (see [Limitations](#-limitations--honest-notes)). The final `best.pt` is selected by Ultralytics' fitness metric, which is why epoch 25 was kept even though a later epoch scored slightly higher on individual metrics.
+
+---
+
+## 🗂 Dataset
+
+The data was annotated and versioned on **[Roboflow](https://roboflow.com)** and exported in the **YOLO segmentation format**.
+
+| Property | Value |
+|---|---|
+| Roboflow workspace | `kavadis-workspace` |
+| Roboflow project | `crop_classification_orin` |
+| Version used for training | **v4** |
+| Export format | `yolo26` (YOLO-style polygon labels) |
+| Training images | 264 |
+| Validation images | 19 (53 labelled instances) |
+| Classes (nc = 5) | fenugreek, gram, linseed, potato, wheat |
+| Background-only images | 0 |
+| Corrupt images / labels | 0 |
+
+Expected layout after download:
+
+```
+crop_classification_orin-4/
+├── data.yaml
+├── train/
+│   ├── images/
+│   └── labels/
+├── valid/
+│   ├── images/
+│   └── labels/
+└── test/
+    ├── images/
+    └── labels/
+```
+
+> 📌 **Note on dataset access:** the dataset lives in a private Roboflow workspace. To reproduce training you will need your own Roboflow API key and access to the project, or you can substitute your own dataset in the same YOLO segmentation format.
+
+---
+
+## 🧠 Model & Training Configuration
+
+### Architecture
+
+**YOLO26n-seg** is the nano segmentation variant of Ultralytics' YOLO26 family. After fusing layers for inference it has 137 layers, 2,704,755 parameters and 9.1 GFLOPs. The detection head was re-initialised for 5 classes (the COCO-pretrained head has 80), and 830 of 844 weight tensors were transferred from the pretrained checkpoint.
+
+### Hyperparameters
+
+| Parameter | Value |
+|---|---|
+| Starting weights | `yolo26n-seg.pt` (pretrained) |
+| Epochs (max) | 100 |
+| Early-stopping patience | 15 |
+| Batch size | 16 |
+| Image size | 640 × 640 |
+| Optimizer | `auto` (Ultralytics default selection) |
+| Initial LR (`lr0`) / final LR factor (`lrf`) | 0.01 / 0.01 |
+| Momentum / weight decay | 0.937 / 0.0005 |
+| Warm-up epochs | 3 |
+| Mixed precision (AMP) | Enabled |
+| Seed | 0 (deterministic) |
+| Device | 1× Tesla T4 (15 GB) |
+
+### Data augmentation (Ultralytics defaults)
+
+| Augmentation | Setting |
+|---|---|
+| Mosaic | 1.0 (disabled for the final 10 epochs via `close_mosaic=10`) |
+| Horizontal flip | 0.5 |
+| Scale jitter | ±0.5 |
+| HSV jitter | H 0.015, S 0.7, V 0.4 |
+| Random erasing | 0.4 |
+| RandAugment | Enabled |
+| Albumentations | Blur, MedianBlur, ToGray, CLAHE (p = 0.01 each) |
+
+---
+
+## 📁 Repository Structure
+
+```
+.
+├── segmentation_model_training.ipynb   # Full training pipeline (Colab-ready)
+├── segment_best.pt                     # Best fine-tuned weights (epoch 25)
+├── README.md                           # You are here
+└── runs/
+    └── segment/
+        └── crop_segmentation_final/    # Ultralytics outputs: curves, confusion matrix, weights
+```
+
+> Adjust this tree to match what you actually commit to your repository.
+
+---
+
+## 🚀 Getting Started
+
+### Requirements
+
+- Python 3.10+
+- A CUDA GPU is strongly recommended for training (CPU is fine for inference)
+- Packages: `ultralytics`, `roboflow`, `opencv-python`, `numpy`, `pandas`, `matplotlib`, `rasterio`
+
+```bash
+pip install -U ultralytics roboflow opencv-python numpy pandas matplotlib rasterio
+```
+
+The notebook was developed and run on **Google Colab** (Python 3.13, PyTorch 2.11 with CUDA 13, Ultralytics 8.4.194), but it will run anywhere the dependencies are installed.
+
+---
+
+## 🔁 Reproducing the Training
+
+1. **Open the notebook** in Google Colab and switch the runtime to a **GPU** (T4 or better).
+
+2. **Provide your Roboflow API key securely.** Never paste it directly into the notebook. In Colab, store it under *Secrets* (🔑 icon) and read it like this:
+
+   ```python
+   from google.colab import userdata
+   from roboflow import Roboflow
+
+   rf = Roboflow(api_key=userdata.get("ROBOFLOW_API_KEY"))
+   project = rf.workspace("kavadis-workspace").project("crop_classification_orin")
+   dataset = project.version(4).download("yolo26")
+   ```
+
+3. **Train:**
+
+   ```python
+   from ultralytics import YOLO
+
+   model = YOLO("yolo26n-seg.pt")
+   results = model.train(
+       data="/content/crop_classification_orin-4/data.yaml",
+       task="segment",
+       epochs=100,
+       patience=15,
+       batch=16,
+       imgsz=640,
+       device=0,
+       project="/content/runs/segment",
+       name="crop_segmentation_final",
+       exist_ok=True,
+       save=True,
+   )
+   ```
+
+4. **Collect the best weights** from `runs/segment/crop_segmentation_final/weights/best.pt`. The notebook copies them to `segment_best.pt`, downloads them to your machine and backs them up to Google Drive.
+
+> ⏱ Training took roughly **5.5 minutes** (0.091 h for 40 epochs) on a T4.
+
+---
+
+##  Inference
+
+### Python
+
+```python
+from ultralytics import YOLO
+
+model = YOLO("segment_best.pt")
+
+# Single image (also accepts folders, URLs, video files, webcam index)
+results = model.predict(
+    source="path/to/field_image.jpg",
+    imgsz=640,
+    conf=0.25,
+    save=True,          # saves annotated output to runs/segment/predict*
+)
+
+for r in results:
+    names = r.names
+    for box, cls, conf in zip(r.boxes.xyxy, r.boxes.cls, r.boxes.conf):
+        print(f"{names[int(cls)]:>10}  conf={conf:.2f}  box={box.tolist()}")
+```
+
+### Getting mask area per crop
+
+```python
+import numpy as np
+from ultralytics import YOLO
+
+model = YOLO("segment_best.pt")
+r = model.predict("path/to/field_image.jpg", conf=0.25)[0]
+
+if r.masks is not None:
+    h, w = r.orig_shape
+    for mask, cls in zip(r.masks.data.cpu().numpy(), r.boxes.cls):
+        coverage = mask.sum() / mask.size * 100   # % of the (resized) frame
+        print(f"{r.names[int(cls)]}: {coverage:.1f}% of frame")
+```
+
+### Command line
+
+```bash
+yolo segment predict model=segment_best.pt source=path/to/images imgsz=640 conf=0.25
+```
+
+### Validate on your own data
+
+```bash
+yolo segment val model=segment_best.pt data=path/to/data.yaml split=test
+```
+
+---
+
+##  Exporting the Model
+
+Ultralytics can export the weights for other runtimes:
+
+```python
+from ultralytics import YOLO
+
+model = YOLO("segment_best.pt")
+model.export(format="onnx")        # ONNX Runtime / OpenCV DNN
+model.export(format="torchscript") # TorchScript
+model.export(format="engine")      # TensorRT (requires NVIDIA GPU + TensorRT)
+model.export(format="tflite")      # TensorFlow Lite for mobile/edge
+```
+
+---
+
